@@ -1,662 +1,590 @@
-const { generateTicket, generateTickets } = require('./ticket');
+const crypto = require('crypto');
+const { generateTickets } = require('./ticket');
+
+const LINE_TYPES = ['topLine', 'middleLine', 'bottomLine'];
+const LINE_NAMES = { topLine: 'Top Line', middleLine: 'Middle Line', bottomLine: 'Bottom Line' };
+
+const DEFAULT_TIMINGS = {
+  startDelayMs: 5 * 1000,            // game start -> auto-draw begins
+  finalClaimsMs: 30 * 1000,          // time to claim after the last number
+  abandonedMs: 15 * 60 * 1000,       // nobody connected -> game is removed
+  hostLobbyGraceMs: 15 * 60 * 1000,  // host offline before starting -> game is cancelled
+  completedRetentionMs: 10 * 60 * 1000, // finished game kept so returning phones see the result
+};
+
+function clampInt(value, min, max, fallback) {
+  const n = Math.floor(Number(value));
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+/** Error with a stable code, so clients need not match on message text. */
+function gameError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+/**
+ * The four corners of a ticket: the first and last NUMBER of the top and bottom rows.
+ * (The corner cells of the 3x9 grid are usually blank, so they can't be used directly.)
+ */
+function getCornerNumbers(ticket) {
+  return [ticket[0], ticket[2]].flatMap((row) => {
+    const numbers = row.filter(Boolean);
+    return [numbers[0], numbers[numbers.length - 1]];
+  });
+}
 
 class GameManager {
-  constructor(io) {
+  constructor(io, timings = {}) {
     this.io = io;
+    this.timings = { ...DEFAULT_TIMINGS, ...timings };
     this.games = new Map(); // gameId -> game object
     this.playerGameMap = new Map(); // socketId -> gameId
   }
 
-  createGame(hostSocketId, hostName, pricePerTicket = 50, numTickets = 1, gameOptions = {}) {
-    // Generate 3-letter game ID
-    const generateGameId = () => {
-      const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-      let result = '';
-      for (let i = 0; i < 3; i++) {
-        result += letters.charAt(Math.floor(Math.random() * letters.length));
-      }
-      return result;
-    };
-    
-    // Ensure unique game ID
-    let gameId;
-    do {
-      gameId = generateGameId();
-    } while (this.games.has(gameId));
-    
-    const game = {
-      id: gameId,
-      host: hostSocketId,
-      players: {}, // socketId -> { name, tickets, status }
-      drawnNumbers: [],
-      remainingNumbers: Array.from({ length: 90 }, (_, i) => i + 1),
-      started: false,
-      pricePerTicket,
-      totalTicketsSold: 0, // Track total tickets sold
-      prizes: {
-        topLine: 0,
-        middleLine: 0,
-        bottomLine: 0,
-        corners: 0,
-        house: 0,
-        early5: 0,
-      },
-      winners: {
-        topLine: null,
-        middleLine: null,
-        bottomLine: null,
-        corners: null,
-        house: [], // Array to store multiple house winners
-        early5: null,
-      },
-      options: {
-        enableEarly5: gameOptions.enableEarly5 || false,
-        enableMultipleHouses: gameOptions.enableMultipleHouses || false,
-        maxHouseWinners: gameOptions.maxHouseWinners || 3,
-        houseReductionPercent: gameOptions.houseReductionPercent || 50, // Each subsequent house gets 50% of previous
-        autoDrawInterval: gameOptions.autoDrawInterval || 15, // Default 15 seconds
-        enableBogey: gameOptions.enableBogey || false,
-      },
-      // Auto-draw settings
-      autoDrawEnabled: false,
-      autoDrawInterval: 10, // Default 10 seconds
-      autoDrawTimer: null,
-    };
-
-    // Host now gets tickets like any other player
-    const hostTickets = generateTickets(Math.min(numTickets, 6));
-    game.players[hostSocketId] = {
-      name: hostName,
-      tickets: hostTickets,
-      status: {},
-      isHost: true, // Mark as host for special privileges
-      disconnected: false,
-    };
-
-    // Update total tickets sold and calculate initial prizes
-    game.totalTicketsSold = numTickets;
-    this.calculatePrizes(game);
-
-    this.games.set(gameId, game);
-    this.playerGameMap.set(hostSocketId, gameId);
-    
-    // Return tickets and initial player list for host
-    const players = [{
-      name: hostName,
-      ticketCount: hostTickets.length
-    }];
-    
-    return { gameId, tickets: hostTickets, players };
-  }
-
-  joinGame(gameId, socketId, playerName, numTickets = 1) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game) throw new Error('Invalid game ID');
-    
-    // Check if this is a reconnection (player with same name exists)
-    const existingPlayer = Object.values(game.players).find(p => p.name === playerName && p.disconnected);
-    if (existingPlayer) {
-      // This is a reconnection - restore the player
-      const oldSocketId = Object.keys(game.players).find(id => game.players[id] === existingPlayer);
-      if (oldSocketId) {
-        // Move player data to new socket ID
-        game.players[socketId] = { ...existingPlayer, disconnected: false, reconnectedAt: Date.now() };
-        delete game.players[oldSocketId];
-        this.playerGameMap.set(socketId, gameId);
-        
-        // If this was the host reconnecting, restore host status
-        if (oldSocketId === game.host) {
-          game.host = socketId;
-          delete game.hostDisconnectedAt;
-        }
-        
-        // If game is running and auto-draw is stopped, resume it
-        if (game.started && !game.autoDrawEnabled && !game.autoDrawTimer && game.remainingNumbers.length > 0) {
-          const interval = game.autoDrawInterval || game.options?.autoDrawInterval || 15;
-          this.startAutoDraw(gameId, interval);
-        }
-        
-        // Return existing tickets and players (no need to recalculate prizes for reconnection)
-        const players = Object.entries(game.players)
-          .filter(([socketId, player]) => !player.disconnected)
-          .map(([_, player]) => ({
-            name: player.name,
-            ticketCount: player.tickets.length,
-            isHost: player.isHost || false
-          }));
-        return { tickets: existingPlayer.tickets, players, reconnected: true, wasHost: oldSocketId === game.host };
-      }
-    }
-    
-    if (game.started) throw new Error('Game already started');
-
-    // Use the new strip-based generator for better ticket distribution
-    const tickets = generateTickets(Math.min(numTickets, 6)); // Max 6 tickets per player
-    
-    game.players[socketId] = {
-      name: playerName,
-      tickets,
-      status: {},
-      disconnected: false,
-    };
-    this.playerGameMap.set(socketId, gameId);
-    
-    // Update total tickets sold and recalculate prizes
-    game.totalTicketsSold += numTickets;
-    this.calculatePrizes(game);
-    
-    // Return players with ticket counts (exclude disconnected players)
-    const players = Object.entries(game.players)
-      .filter(([socketId, player]) => !player.disconnected)
-      .map(([_, player]) => ({
-        name: player.name,
-        ticketCount: player.tickets.length,
-        isHost: player.isHost || false
-      }));
-    return { tickets, players };
-  }
-
-  startGame(gameId, socketId) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game) throw new Error('Invalid game ID');
-    if (socketId !== game.host) throw new Error('Only host can start the game');
-    game.started = true;
-    
-    // Auto-start number drawing after 5 seconds using host's chosen interval
-    setTimeout(() => {
-      const game = this.games.get(gameId);
-      const interval = game?.options?.autoDrawInterval || 15;
-      this.startAutoDraw(gameId, interval);
-    }, 5000);
-  }
-
-  cancelGame(gameId, socketId) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game) throw new Error('Invalid game ID');
-    if (socketId !== game.host) throw new Error('Only host can cancel the game');
-    
-    // Clean up the game immediately
-    this.games.delete(gameId);
-    // Remove all players from the game mapping
-    Object.keys(game.players).forEach(playerId => {
-      this.playerGameMap.delete(playerId);
-    });
-  }
-
-  drawNumber(gameId, socketId = null, chosenNumber = null) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game) throw new Error('Invalid game ID');
-    // Remove host-only restriction - anyone can draw (but this will mainly be server-called)
-    if (!game.started) throw new Error('Game not started');
-    if (game.remainingNumbers.length === 0) throw new Error('All numbers drawn');
-
-    let number;
-    if (chosenNumber) {
-      if (!game.remainingNumbers.includes(chosenNumber)) {
-        throw new Error('Number already drawn or invalid');
-      }
-      // remove chosenNumber from remainingNumbers
-      game.remainingNumbers = game.remainingNumbers.filter((n) => n !== chosenNumber);
-      number = chosenNumber;
-    } else {
-      const idx = Math.floor(Math.random() * game.remainingNumbers.length);
-      number = game.remainingNumbers.splice(idx, 1)[0];
-    }
-    game.drawnNumbers.push(number);
-    
-    return number;
-  }
-
-  endGame(gameId, reason = 'Game ended') {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game) return;
-    
-    // Clear any pending grace timer so it doesn't fire again
-    if (game.lastNumberGraceTimer) {
-      clearTimeout(game.lastNumberGraceTimer);
-      game.lastNumberGraceTimer = null;
-    }
-
-    // Notify all players that the game has ended
-    this.io.to(gameId).emit('game_completed', { 
-      reason,
-      winners: game.winners,
-      totalNumbers: game.drawnNumbers.length
-    });
-    
-    // Clean up the game after a short delay to allow players to see the message
-    setTimeout(() => {
-      this.games.delete(gameId);
-      // Remove all players from the game mapping
-      Object.keys(game.players).forEach(socketId => {
-        this.playerGameMap.delete(socketId);
-      });
-    }, 5000); // 5 second delay
-  }
-
-  validateClaim(gameId, socketId, claimType, lines = [], markedNumbersMap = {}) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game) throw new Error('Invalid game ID');
-    const player = game.players[socketId];
-    if (!player) throw new Error('Player not in game');
-
-    const { tickets } = player;
-    if (!tickets || tickets.length === 0) {
-      return { valid: false, reason: 'No tickets found' };
-    }
-
-    // Scan all tickets to find a valid claim
-    for (let ticketIndex = 0; ticketIndex < tickets.length; ticketIndex++) {
-      const ticket = tickets[ticketIndex];
-      const flatTicketNumbers = ticket.flat().filter(Boolean);
-      const markedNumbersForTicket = markedNumbersMap?.[ticketIndex] || [];
-
-      if (claimType === 'line') {
-        const lineIndex = lines?.[0] ?? 0;
-        const lineTypes = ['topLine', 'middleLine', 'bottomLine'];
-        const lineType = lineTypes[lineIndex];
-        
-        if (game.winners[lineType]) {
-            continue; // This prize already claimed, check next ticket
-        }
-        
-        const lineNumbers = ticket[lineIndex].filter(Boolean);
-        const allCalled = lineNumbers.every((n) => game.drawnNumbers.includes(n) && markedNumbersForTicket.includes(n));
-        if (allCalled) {
-          game.winners[lineType] = player.name;
-            return { valid: true, lineType, playerName: player.name, ticketIndex };
-        }
-      } else if (claimType === 'corners') {
-        if (game.winners.corners) {
-            continue; // Prize already claimed, check next ticket
-        }
-        
-        // Corner positions: [0,0], [0,8], [2,0], [2,8]
-        const cornerNumbers = [
-          ticket[0][0], ticket[0][8], ticket[2][0], ticket[2][8]
-        ].filter(Boolean);
-        
-        const allCalled = cornerNumbers.every((n) => game.drawnNumbers.includes(n) && markedNumbersForTicket.includes(n));
-        if (allCalled) {
-          game.winners.corners = player.name;
-            return { valid: true, playerName: player.name, ticketIndex };
-        }
-      } else if (claimType === 'early5') {
-        if (!game.options.enableEarly5 || game.winners.early5) {
-          continue; // Early 5 not enabled or already claimed
-        }
-        
-        const calledNumbers = flatTicketNumbers.filter(n => game.drawnNumbers.includes(n) && markedNumbersForTicket.includes(n));
-        if (calledNumbers.length >= 5) {
-          game.winners.early5 = player.name;
-          return { valid: true, playerName: player.name, ticketIndex };
-        }
-      } else if (claimType === 'house') {
-        // Check if multiple houses are allowed and if limit is reached
-        if (!game.options.enableMultipleHouses && game.winners.house.length > 0) {
-          continue; // Multiple houses not enabled and one already claimed
-        }
-        if (game.winners.house.length >= game.options.maxHouseWinners) {
-          continue; // Maximum house winners reached
-        }
-        
-        // Check if this player already won a house
-        const playerAlreadyWonHouse = game.winners.house.some(winner => winner.playerName === player.name);
-        if (playerAlreadyWonHouse) {
-          continue; // Player already won a house
-        }
-        
-        const allCalled = flatTicketNumbers.every((n) => game.drawnNumbers.includes(n) && markedNumbersForTicket.includes(n));
-        if (allCalled) {
-          const housePosition = game.winners.house.length + 1;
-          let prizeAmount = game.prizes.house;
-          
-          // Calculate reduced prize for subsequent houses
-          for (let i = 1; i < housePosition; i++) {
-            prizeAmount = Math.floor(prizeAmount * (game.options.houseReductionPercent / 100));
-          }
-          
-          game.winners.house.push({
-            playerName: player.name,
-            position: housePosition,
-            prizeAmount: prizeAmount
-          });
-          
-          return { valid: true, playerName: player.name, ticketIndex, housePosition, prizeAmount };
-        }
-      }
-    }
-
-    // No valid claim found in any ticket
-    if (claimType === 'line') {
-      const lineIndex = lines?.[0] ?? 0;
-      const lineTypes = ['Top Line', 'Middle Line', 'Bottom Line'];
-      const lineType = lineTypes[lineIndex];
-      
-      if (game.winners[['topLine', 'middleLine', 'bottomLine'][lineIndex]]) {
-        return { valid: false, reason: `${lineType} already claimed` };
-      }
-      return { valid: false, reason: `${lineType} not complete on any ticket` };
-    } else if (claimType === 'corners') {
-      if (game.winners.corners) {
-        return { valid: false, reason: 'Corners already claimed' };
-      }
-      return { valid: false, reason: 'Corners not complete on any ticket' };
-    } else if (claimType === 'early5') {
-      if (!game.options.enableEarly5) {
-        return { valid: false, reason: 'Early 5 not enabled for this game' };
-      }
-      if (game.winners.early5) {
-        return { valid: false, reason: 'Early 5 already claimed' };
-      }
-      return { valid: false, reason: 'Need at least 5 numbers called on any ticket' };
-    } else if (claimType === 'house') {
-      if (!game.options.enableMultipleHouses && game.winners.house.length > 0) {
-        return { valid: false, reason: 'Full House already claimed' };
-      }
-      if (game.winners.house.length >= game.options.maxHouseWinners) {
-        return { valid: false, reason: 'Maximum Full House winners reached' };
-      }
-      const playerAlreadyWonHouse = game.winners.house.some(winner => winner.playerName === player.name);
-      if (playerAlreadyWonHouse) {
-        return { valid: false, reason: 'You already won a Full House' };
-      }
-      return { valid: false, reason: 'Full House not complete on any ticket' };
-    }
-    
-    return { valid: false, reason: 'Invalid claim type' };
-  }
-
-  calculatePrizes(game) {
-    const totalRevenue = game.totalTicketsSold * game.pricePerTicket;
-    
-    // Prize distribution percentages
-    const distribution = {
-      topLine: 0.15,      // 15%
-      middleLine: 0.15,   // 15%
-      bottomLine: 0.15,   // 15%
-      corners: 0.10,      // 10%
-      house: 0.35,        // 35%
-      early5: 0.05,       // 5%
-      // Remaining 5% goes to host as commission
-    };
-    
-    // Calculate base prizes
-    game.prizes.topLine = Math.floor(totalRevenue * distribution.topLine);
-    game.prizes.middleLine = Math.floor(totalRevenue * distribution.middleLine);
-    game.prizes.bottomLine = Math.floor(totalRevenue * distribution.bottomLine);
-    game.prizes.corners = Math.floor(totalRevenue * distribution.corners);
-    game.prizes.house = Math.floor(totalRevenue * distribution.house);
-    
-    // Only set Early 5 prize if enabled
-    if (game.options.enableEarly5) {
-      game.prizes.early5 = Math.floor(totalRevenue * distribution.early5);
-    } else {
-      game.prizes.early5 = 0;
-      // Add Early 5 percentage to house if not enabled
-      game.prizes.house += Math.floor(totalRevenue * distribution.early5);
-    }
-  }
-
-  checkGameCompletion(gameId) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game) return false;
-
-    // Check 1: No more active players left
-    const activePlayers = Object.values(game.players).filter(player => !player.disconnected);
-    if (activePlayers.length === 0) {
-      console.log(`Game ${gameId} ending: No players remaining`);
-      this.stopAutoDraw(gameId);
-      this.endGame(gameId, 'Game ended - no players remaining');
-      return true;
-    }
-
-    // Check 2: No more numbers left to draw
-    if (game.remainingNumbers.length === 0) {
-      // All numbers have been drawn, but give players some time to make their final claims
-      const gracePeriodMs = (game.options?.postLastNumberGraceSeconds || 10) * 1000; // default 10 s
-
-      // Stop auto-draw so the timer isn't needlessly firing
-      this.stopAutoDraw(gameId);
-
-      // If a grace timer is not already running, start one
-      if (!game.lastNumberGraceTimer) {
-        console.log(`Game ${gameId}: all numbers drawn. Starting ${gracePeriodMs / 1000}s grace period before ending.`);
-        game.lastNumberGraceTimer = setTimeout(() => {
-          // End the game if it hasn't ended for some other reason
-          if (this.games.has(gameId)) {
-            console.log(`Game ${gameId}: grace period elapsed – ending game.`);
-            this.endGame(gameId, 'Game completed – all numbers were drawn and grace period elapsed');
-          }
-        }, gracePeriodMs);
-      }
-
-      // Don't end the game immediately – allow claims during grace period
-      return false;
-    }
-
-    // Check 3: All prizes are claimed
-    const allPrizesClaimed = 
-      game.winners.topLine && 
-      game.winners.middleLine && 
-      game.winners.bottomLine && 
-      game.winners.corners && 
-      (!game.options.enableEarly5 || game.winners.early5) &&
-      (game.options.enableMultipleHouses ? 
-        game.winners.house.length >= game.options.maxHouseWinners : 
-        game.winners.house.length > 0);
-
-    if (allPrizesClaimed) {
-      console.log(`Game ${gameId} ending: All prizes claimed`);
-      this.stopAutoDraw(gameId);
-      this.endGame(gameId, 'Game completed - all prizes have been claimed!');
-      return true;
-    }
-    
-    return false;
-  }
-
-  // Auto-draw functionality - now server-managed
-  startAutoDraw(gameId, interval = 15) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game || !game.started) return false;
-
-    // Clear any existing timer
-    this.stopAutoDraw(gameId);
-
-    game.autoDrawEnabled = true;
-    game.autoDrawInterval = interval;
-    
-    console.log(`Starting auto-draw for game ${gameId} with ${interval}s interval`);
-    
-    // Start the auto-draw timer
-    game.autoDrawTimer = setInterval(() => {
-      const drawnNumber = this.drawNextNumber(gameId);
-      if (drawnNumber) {
-        // console.log(`Auto-drew number ${drawnNumber} for game ${gameId}`);
-        this.io.to(gameId).emit('number_drawn', { 
-          number: drawnNumber, 
-          drawnNumbers: game.drawnNumbers,
-          remainingCount: game.remainingNumbers.length,
-          autoDrawn: true
-        });
-      }
-    }, interval * 1000);
-
-    // Notify players that auto-draw started
-    this.io.to(gameId).emit('auto_draw_started', { interval });
-    return true;
-  }
-
-  stopAutoDraw(gameId) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game) return false;
-
-    game.autoDrawEnabled = false;
-    if (game.autoDrawTimer) {
-      clearInterval(game.autoDrawTimer);
-      game.autoDrawTimer = null;
-    }
-    // Emit event so clients can update UI
-    this.io.to(gameId).emit('auto_draw_stopped');
-    return true;
-  }
-
-  drawNextNumber(gameId) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game || !game.started) {
-      this.stopAutoDraw(gameId);
-      return null;
-    }
-
-    // Check if game should end before drawing
-    if (this.checkGameCompletion(gameId)) {
-      return null;
-    }
-
-    // If no numbers left, game completion check above will handle it
-    if (game.remainingNumbers.length === 0) {
-      return null;
-    }
-
-    // Draw a random number
-    const randomIndex = Math.floor(Math.random() * game.remainingNumbers.length);
-    const drawnNumber = game.remainingNumbers.splice(randomIndex, 1)[0];
-    game.drawnNumbers.push(drawnNumber);
-
-    // Check if game should end after drawing (e.g., if this was the last number)
-    setTimeout(() => {
-      this.checkGameCompletion(gameId);
-    }, 100); // Small delay to allow the number to be processed
-
-    return drawnNumber;
-  }
-
-  removePlayer(socketId) {
-    const gameId = this.playerGameMap.get(socketId);
-    if (!gameId) return;
-    const game = this.games.get(gameId);
-    if (!game) return;
-    
-    // Don't immediately remove players - they might reconnect
-    // Just mark them as disconnected
-    if (game.players[socketId]) {
-      game.players[socketId].disconnected = true;
-      game.players[socketId].disconnectedAt = Date.now();
-    }
-    
-    this.playerGameMap.delete(socketId);
-    const playerName = game.players[socketId]?.name || 'Unknown';
-    this.io.to(gameId).emit('player_left', { playerId: socketId, playerName });
-
-    // Check if game should end due to no remaining players
-    if (game.started) {
-      this.checkGameCompletion(gameId);
-    }
-
-    // Handle host disconnection - game continues without host
-    if (socketId === game.host) {
-      if (!game.started) {
-        // Host left before game started - cancel immediately
-      this.games.delete(gameId);
-        this.io.to(gameId).emit('game_cancelled', { reason: 'Host left before game started' });
-        // Clean up all player mappings
-        Object.keys(game.players).forEach(playerId => {
-          this.playerGameMap.delete(playerId);
-        });
-      } else {
-        // Host left during game - game continues automatically
-        console.log(`Host left game ${gameId}, but game continues with server management`);
-        this.io.to(gameId).emit('host_left', { 
-          message: 'Host has left the game, but the game continues automatically!' 
-        });
-        // No need to set timers - game runs independently now
-      }
-    }
-    
-    // Clean up completely disconnected games after 10 minutes
-    setTimeout(() => {
-      const currentGame = this.games.get(gameId);
-      if (currentGame) {
-        const allDisconnected = Object.values(currentGame.players).every(player => 
-          player.disconnected && (Date.now() - player.disconnectedAt) > 2 * 60 * 1000 // 2 minutes
-        );
-        if (allDisconnected) {
-          console.log(`Cleaning up abandoned game ${gameId} - all players disconnected`);
-          this.stopAutoDraw(gameId);
-          this.games.delete(gameId);
-          Object.keys(currentGame.players).forEach(playerId => {
-            this.playerGameMap.delete(playerId);
-          });
-        }
-      }
-    }, 10 * 60 * 1000); // 10 minutes
-  }
+  /* ------------------------------ Lookup helpers ------------------------------ */
 
   getGame(gameId) {
-    return this.games.get(gameId?.toUpperCase?.() || gameId);
+    return this.games.get(typeof gameId === 'string' ? gameId.trim().toUpperCase() : gameId);
   }
 
-  getGameDetails(gameId) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game) throw new Error('Invalid game ID');
-    if (game.started) throw new Error('Game already started');
-    
-    // Count all connected players (including host since host is now also a player)
-    const playerCount = Object.entries(game.players)
-      .filter(([socketId, player]) => !player.disconnected)
-      .length;
-    
-    return {
-      pricePerTicket: game.pricePerTicket,
-      prizes: game.prizes,
-      playerCount,
-      totalTicketsSold: game.totalTicketsSold,
-      totalRevenue: game.totalTicketsSold * game.pricePerTicket,
-      options: game.options
-    };
+  requireGame(gameId) {
+    const game = this.getGame(gameId);
+    if (!game) throw gameError('GAME_NOT_FOUND', 'Game not found. It may have been cancelled or expired.');
+    return game;
   }
 
-  getPlayersForUser(gameId, socketId) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game) return [];
-    
-    // Return all connected players with ticket counts (including host since host is now also a player)
+  requireHost(gameId, socketId, action) {
+    const game = this.requireGame(gameId);
+    if (socketId !== game.host) throw gameError('NOT_HOST', `Only the host can ${action}`);
+    return game;
+  }
+
+  connectedPlayers(game) {
+    return Object.values(game.players).filter((p) => !p.disconnected);
+  }
+
+  getPlayerList(game) {
     return Object.entries(game.players)
-      .filter(([socketId, player]) => !player.disconnected)
+      .filter(([, player]) => !player.left)
       .map(([playerId, player]) => ({
         name: player.name,
         ticketCount: player.tickets.length,
-        isHost: playerId === game.host
+        isHost: playerId === game.host,
+        offline: player.disconnected,
       }));
   }
 
-  // Pause auto-draw for a specified number of seconds and then resume automatically
-  pauseAutoDraw(gameId, pauseSeconds = 8) {
-    const game = this.games.get(gameId?.toUpperCase?.() || gameId);
-    if (!game || !game.started) return false;
+  /** Everything a client needs to draw the game from scratch (first load or after a reconnect). */
+  getStateFor(game, socketId) {
+    const player = game.players[socketId];
+    return {
+      gameId: game.id,
+      started: game.started,
+      completed: game.completed,
+      isHost: game.host === socketId,
+      tickets: player.tickets,
+      players: this.getPlayerList(game),
+      prizes: game.prizes,
+      totalRevenue: game.totalTicketsSold * game.pricePerTicket,
+      pricePerTicket: game.pricePerTicket,
+      options: game.options,
+      winners: game.winners,
+      winnings: player.winnings,
+      drawnNumbers: game.drawnNumbers,
+      remainingCount: game.remainingNumbers.length,
+      autoDrawEnabled: game.autoDrawEnabled,
+      penaltySeconds: this.penaltyRemaining(player),
+    };
+  }
 
-    // Stop current auto draw (also emits auto_draw_stopped)
-    this.stopAutoDraw(gameId);
+  /* --------------------------- Creating and joining --------------------------- */
 
-    // Clear any existing resume timer
-    if (game.autoDrawResumeTimer) {
-      clearTimeout(game.autoDrawResumeTimer);
-      game.autoDrawResumeTimer = null;
+  createGame(hostSocketId, hostName, pricePerTicket = 50, numTickets = 1, gameOptions = {}) {
+    const name = this.cleanName(hostName);
+    const options = gameOptions || {};
+    this.leaveGame(hostSocketId);
+
+    const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    let gameId;
+    do {
+      gameId = Array.from({ length: 3 }, () => letters[Math.floor(Math.random() * letters.length)]).join('');
+    } while (this.games.has(gameId));
+
+    const game = {
+      id: gameId,
+      host: hostSocketId,
+      players: {}, // socketId -> player
+      drawnNumbers: [],
+      remainingNumbers: Array.from({ length: 90 }, (_, i) => i + 1),
+      started: false,
+      completed: null, // { reason, winners, totalNumbers } once finished
+      pricePerTicket: clampInt(pricePerTicket, 0, 1000000, 50),
+      totalTicketsSold: 0,
+      prizes: { topLine: 0, middleLine: 0, bottomLine: 0, corners: 0, house: 0, houses: [], early5: 0 },
+      winners: { topLine: null, middleLine: null, bottomLine: null, corners: null, house: [], early5: null },
+      options: {
+        enableEarly5: !!options.enableEarly5,
+        enableMultipleHouses: !!options.enableMultipleHouses,
+        maxHouseWinners: clampInt(options.maxHouseWinners, 1, 20, 3),
+        houseReductionPercent: clampInt(options.houseReductionPercent, 0, 100, 50), // each further house pays this much less
+        autoDrawInterval: clampInt(options.autoDrawInterval, 3, 120, 15),
+        enableBogey: !!options.enableBogey,
+      },
+      autoDrawEnabled: false,
+      autoDrawTimer: null,
+      resumeTimer: null,
+      resumeAt: 0,
+      startTimer: null,
+      finalClaimsTimer: null,
+      abandonTimer: null,
+      hostTimer: null,
+      cleanupTimer: null,
+      waitingForPlayers: false, // drawing is on hold because nobody is connected
+    };
+
+    this.games.set(gameId, game);
+    const player = this.addPlayer(game, hostSocketId, name, numTickets);
+    return { game, token: player.token };
+  }
+
+  cleanName(name) {
+    const cleaned = typeof name === 'string' ? name.trim().slice(0, 20) : '';
+    if (!cleaned) throw gameError('INVALID_NAME', 'Please enter your name');
+    return cleaned;
+  }
+
+  addPlayer(game, socketId, name, numTickets) {
+    const player = {
+      name,
+      token: crypto.randomUUID(), // secret that lets this device reclaim its seat
+      tickets: generateTickets(clampInt(numTickets, 1, 6, 1)),
+      houseTickets: [], // indexes of tickets that already won a full house
+      winnings: [],
+      penaltyUntil: 0,
+      disconnected: false,
+      left: false,
+    };
+    game.players[socketId] = player;
+    this.playerGameMap.set(socketId, game.id);
+    game.totalTicketsSold += player.tickets.length;
+    this.calculatePrizes(game);
+    return player;
+  }
+
+  joinGame(gameId, socketId, playerName, numTickets = 1) {
+    const game = this.requireGame(gameId);
+
+    // Double tap on "Join" - this connection already has a seat
+    if (game.players[socketId]) {
+      return { game, token: game.players[socketId].token, reconnected: false };
     }
 
-    // Schedule auto draw to resume
-    game.autoDrawResumeTimer = setTimeout(() => {
-      // Ensure game still exists and not completed/cancelled
-      const currentGame = this.games.get(gameId);
-      if (currentGame && !this.checkGameCompletion(gameId)) {
-        const interval = currentGame.autoDrawInterval || currentGame?.options?.autoDrawInterval || 15;
-        this.startAutoDraw(gameId, interval);
-      }
-    }, pauseSeconds * 1000);
+    const name = this.cleanName(playerName);
+    const sameName = Object.entries(game.players)
+      .find(([, p]) => p.name.toLowerCase() === name.toLowerCase());
 
+    if (sameName) {
+      const [oldSocketId, player] = sameName;
+      if (!player.disconnected) {
+        throw gameError('NAME_TAKEN', `"${player.name}" is already in this game. If that is you, wait a minute and try again; otherwise pick another name.`);
+      }
+      this.leaveGame(socketId);
+      this.moveSeat(game, oldSocketId, socketId);
+      return { game, token: player.token, reconnected: true };
+    }
+
+    if (game.completed) throw gameError('GAME_OVER', 'This game has already finished.');
+    if (game.started) {
+      throw gameError('ALREADY_STARTED', 'This game has already started. To rejoin it, enter the exact name you played with.');
+    }
+
+    this.leaveGame(socketId);
+    const player = this.addPlayer(game, socketId, name, numTickets);
+    return { game, token: player.token, reconnected: false };
+  }
+
+  /**
+   * Reclaim a seat using the token handed out on create/join. Works even while the server
+   * still believes the old connection is alive, which is the normal case for a phone that
+   * has just been unlocked. Returns the replaced socket id (if any) so it can be closed.
+   */
+  rejoinGame(gameId, socketId, token) {
+    const game = this.requireGame(gameId);
+    const entry = token && Object.entries(game.players).find(([, p]) => p.token === token);
+    if (!entry) throw gameError('SEAT_NOT_FOUND', 'You are no longer part of this game.');
+
+    const [oldSocketId, player] = entry;
+    if (oldSocketId === socketId) return { game, replacedSocketId: null, wasOffline: false };
+
+    const wasOffline = player.disconnected;
+    this.moveSeat(game, oldSocketId, socketId);
+    return { game, replacedSocketId: wasOffline ? null : oldSocketId, wasOffline };
+  }
+
+  moveSeat(game, oldSocketId, socketId) {
+    const player = game.players[oldSocketId];
+    delete game.players[oldSocketId];
+    this.playerGameMap.delete(oldSocketId);
+
+    player.disconnected = false;
+    player.left = false;
+    game.players[socketId] = player;
+    this.playerGameMap.set(socketId, game.id);
+
+    if (game.host === oldSocketId) {
+      game.host = socketId;
+      clearTimeout(game.hostTimer);
+      game.hostTimer = null;
+    }
+
+    clearTimeout(game.abandonTimer);
+    game.abandonTimer = null;
+
+    // Continue only if drawing was held because everyone was away - never override a pause
+    if (game.waitingForPlayers) {
+      game.waitingForPlayers = false;
+      this.startAutoDraw(game.id);
+    }
+  }
+
+  /* ---------------------------- Leaving and dropping --------------------------- */
+
+  /** Connection dropped (screen off, bad signal...). The seat and tickets are kept. */
+  disconnectPlayer(socketId) {
+    const game = this.getGame(this.playerGameMap.get(socketId));
+    this.playerGameMap.delete(socketId);
+    const player = game?.players[socketId];
+    if (!player) return null;
+
+    player.disconnected = true;
+    if (game.completed) return null;
+
+    if (socketId === game.host && !game.started) {
+      clearTimeout(game.hostTimer);
+      game.hostTimer = setTimeout(() => {
+        if (!game.started) this.cancelGame(game, 'The host did not come back');
+      }, this.timings.hostLobbyGraceMs);
+    }
+    this.holdIfEmpty(game);
+    return { game, player };
+  }
+
+  /** Player pressed Exit. */
+  leaveGame(socketId) {
+    const game = this.getGame(this.playerGameMap.get(socketId));
+    this.playerGameMap.delete(socketId);
+    const player = game?.players[socketId];
+    if (!player) return null;
+
+    if (game.completed) {
+      player.disconnected = true;
+      return null;
+    }
+    if (!game.started) {
+      if (socketId === game.host) {
+        this.cancelGame(game, 'Host cancelled the game');
+        return null;
+      }
+      // Not started yet, so the tickets are simply returned
+      delete game.players[socketId];
+      game.totalTicketsSold -= player.tickets.length;
+      this.calculatePrizes(game);
+      return { game, player };
+    }
+
+    player.disconnected = true;
+    player.left = true;
+    if (Object.values(game.players).every((p) => p.left)) {
+      this.endGame(game, 'Game ended - no players remaining');
+      return null;
+    }
+    this.holdIfEmpty(game);
+    return { game, player };
+  }
+
+  /** With nobody connected, stop drawing until someone returns; remove the game if no one does. */
+  holdIfEmpty(game) {
+    if (this.connectedPlayers(game).length > 0) return;
+    // A pause in progress keeps its own timer; startAutoDraw holds if nobody is back by then
+    if (game.started && game.remainingNumbers.length > 0 && !game.resumeTimer) {
+      this.stopAutoDraw(game.id);
+      game.waitingForPlayers = true;
+    }
+    clearTimeout(game.abandonTimer);
+    game.abandonTimer = setTimeout(() => {
+      console.log(`Removing abandoned game ${game.id}`);
+      this.destroyGame(game);
+    }, this.timings.abandonedMs);
+  }
+
+  cancelGame(game, reason) {
+    this.io.to(game.id).emit('game_cancelled', { reason });
+    this.destroyGame(game);
+  }
+
+  clearTimers(game) {
+    clearInterval(game.autoDrawTimer);
+    game.autoDrawTimer = null;
+    game.autoDrawEnabled = false;
+    for (const name of ['resumeTimer', 'startTimer', 'finalClaimsTimer', 'abandonTimer', 'hostTimer', 'cleanupTimer']) {
+      clearTimeout(game[name]);
+      game[name] = null;
+    }
+  }
+
+  destroyGame(game) {
+    this.clearTimers(game);
+    this.games.delete(game.id);
+    Object.keys(game.players).forEach((socketId) => {
+      if (this.playerGameMap.get(socketId) === game.id) this.playerGameMap.delete(socketId);
+    });
+  }
+
+  /* --------------------------------- Game flow --------------------------------- */
+
+  startGame(gameId, socketId) {
+    const game = this.requireHost(gameId, socketId, 'start the game');
+    if (game.started) throw gameError('ALREADY_STARTED', 'Game already started');
+    game.started = true;
+    game.startTimer = setTimeout(() => {
+      game.startTimer = null;
+      if (!game.waitingForPlayers && !game.resumeTimer) this.startAutoDraw(game.id);
+    }, this.timings.startDelayMs);
+    return game;
+  }
+
+  endGame(game, reason) {
+    if (game.completed) return;
+    this.clearTimers(game);
+    game.waitingForPlayers = false;
+    game.completed = { reason, winners: game.winners, totalNumbers: game.drawnNumbers.length };
+    this.io.to(game.id).emit('game_completed', game.completed);
+    game.cleanupTimer = setTimeout(() => this.destroyGame(game), this.timings.completedRetentionMs);
+  }
+
+  startAutoDraw(gameId) {
+    const game = this.getGame(gameId);
+    if (!game || !game.started || game.completed) return false;
+
+    this.stopAutoDraw(gameId, true);
+    clearTimeout(game.startTimer);
+    game.startTimer = null;
+    if (this.checkGameCompletion(gameId) || game.remainingNumbers.length === 0) return false;
+    if (this.connectedPlayers(game).length === 0) {
+      game.waitingForPlayers = true; // continues when someone reconnects
+      return false;
+    }
+
+    const interval = game.options.autoDrawInterval;
+    game.autoDrawEnabled = true;
+    game.autoDrawTimer = setInterval(() => this.drawNextNumber(game), interval * 1000);
+    this.io.to(game.id).emit('auto_draw_started', { interval });
     return true;
+  }
+
+  stopAutoDraw(gameId, silent = false) {
+    const game = this.getGame(gameId);
+    if (!game) return;
+    game.autoDrawEnabled = false;
+    clearInterval(game.autoDrawTimer);
+    game.autoDrawTimer = null;
+    clearTimeout(game.resumeTimer);
+    game.resumeTimer = null;
+    game.resumeAt = 0;
+    if (!silent) this.io.to(game.id).emit('auto_draw_stopped');
+  }
+
+  /** Pause drawing and resume automatically. Never shortens a pause already in progress. */
+  pauseAutoDraw(gameId, pauseSeconds = 8) {
+    const game = this.getGame(gameId);
+    if (!game || !game.started || game.completed) return false;
+    if (game.remainingNumbers.length === 0) return false; // nothing left to pause
+
+    const resumeAt = Math.max(game.resumeAt, Date.now() + pauseSeconds * 1000);
+    this.stopAutoDraw(gameId);
+    game.resumeAt = resumeAt;
+    game.resumeTimer = setTimeout(() => this.startAutoDraw(gameId), resumeAt - Date.now());
+    return true;
+  }
+
+  drawNextNumber(game) {
+    const index = Math.floor(Math.random() * game.remainingNumbers.length);
+    const [number] = game.remainingNumbers.splice(index, 1);
+    game.drawnNumbers.push(number);
+    this.io.to(game.id).emit('number_drawn', {
+      number,
+      drawnNumbers: game.drawnNumbers,
+      remainingCount: game.remainingNumbers.length,
+    });
+    this.checkGameCompletion(game.id);
+    return number;
+  }
+
+  /** Ends the game if every prize is gone; opens the final claim window after the last number. */
+  checkGameCompletion(gameId) {
+    const game = this.getGame(gameId);
+    if (!game || !game.started) return false;
+    if (game.completed) return true;
+
+    const { winners, options } = game;
+    const allPrizesClaimed = LINE_TYPES.every((line) => winners[line])
+      && winners.corners
+      && (!options.enableEarly5 || winners.early5)
+      && winners.house.length >= this.housesAvailable(game);
+
+    if (allPrizesClaimed) {
+      this.endGame(game, 'Game completed - all prizes have been claimed!');
+      return true;
+    }
+
+    if (game.remainingNumbers.length === 0 && !game.finalClaimsTimer) {
+      this.stopAutoDraw(gameId);
+      const seconds = Math.round(this.timings.finalClaimsMs / 1000);
+      this.io.to(game.id).emit('final_claims', { seconds });
+      game.finalClaimsTimer = setTimeout(
+        () => this.endGame(game, 'Game completed - all numbers were drawn'),
+        this.timings.finalClaimsMs
+      );
+    }
+    return false;
+  }
+
+  /* ----------------------------------- Claims ---------------------------------- */
+
+  penaltyRemaining(player) {
+    return Math.max(0, Math.ceil((player.penaltyUntil - Date.now()) / 1000));
+  }
+
+  /**
+   * Check a claim and record the win. A rejected claim has `falseClaim: true` only when the
+   * player's tickets really don't qualify - not when someone else simply got there first.
+   */
+  validateClaim(gameId, socketId, claimType, lines, markedNumbers) {
+    const game = this.requireGame(gameId);
+    const player = game.players[socketId];
+    if (!player) throw gameError('SEAT_NOT_FOUND', 'You are not connected to this game. Please wait a moment and try again.');
+
+    const reject = (reason, falseClaim = false) => ({ valid: false, reason, falseClaim });
+    if (!game.started) return reject('The game has not started yet');
+    if (game.completed) return reject('The game is over');
+
+    const penalty = this.penaltyRemaining(player);
+    if (penalty > 0) return reject(`Penalty active (${penalty}s)`);
+
+    const { winners, options, prizes } = game;
+    const drawn = new Set(game.drawnNumbers);
+
+    // First ticket on which `test(isDone, ticket, index)` passes, or -1
+    const findTicket = (test) => player.tickets.findIndex((ticket, index) => {
+      const marks = markedNumbers?.[index];
+      const marked = new Set(Array.isArray(marks) ? marks : []);
+      return test((n) => drawn.has(n) && marked.has(n), ticket, index);
+    });
+
+    const win = (ticketIndex, prizeMessage, prizeAmount, extra = {}) => {
+      player.winnings.push({ prize: prizeMessage, amount: prizeAmount });
+      return { valid: true, playerName: player.name, ticketIndex, prizeMessage, prizeAmount, ...extra };
+    };
+
+    if (claimType === 'line') {
+      const lineIndex = Array.isArray(lines) ? lines[0] : undefined;
+      const lineType = LINE_TYPES[lineIndex];
+      if (!lineType) return reject('Invalid line');
+      if (winners[lineType]) return reject(`${LINE_NAMES[lineType]} already claimed`);
+
+      const index = findTicket((isDone, ticket) => ticket[lineIndex].filter(Boolean).every(isDone));
+      if (index < 0) return reject(`${LINE_NAMES[lineType]} not complete on any ticket`, true);
+      winners[lineType] = player.name;
+      return win(index, LINE_NAMES[lineType], prizes[lineType], { lineIndex });
+    }
+
+    if (claimType === 'corners') {
+      if (winners.corners) return reject('Corners already claimed');
+      const index = findTicket((isDone, ticket) => getCornerNumbers(ticket).every(isDone));
+      if (index < 0) return reject('Corners not complete on any ticket', true);
+      winners.corners = player.name;
+      return win(index, 'Corners', prizes.corners);
+    }
+
+    if (claimType === 'early5') {
+      if (!options.enableEarly5) return reject('Early 5 not enabled for this game');
+      if (winners.early5) return reject('Early 5 already claimed');
+      const index = findTicket((isDone, ticket) => ticket.flat().filter((n) => n && isDone(n)).length >= 5);
+      if (index < 0) return reject('Need at least 5 called numbers on one ticket', true);
+      winners.early5 = player.name;
+      return win(index, 'Early 5', prizes.early5);
+    }
+
+    if (claimType === 'house') {
+      const houseCount = winners.house.length;
+      if (!options.enableMultipleHouses && houseCount > 0) return reject('Full House already claimed');
+      if (options.enableMultipleHouses && houseCount >= options.maxHouseWinners) {
+        return reject('Maximum Full House winners reached');
+      }
+      if (player.houseTickets.length === player.tickets.length) {
+        return reject('All your tickets have already won a Full House');
+      }
+
+      // One house per ticket: a player with several tickets can win once with each
+      const index = findTicket((isDone, ticket, i) =>
+        !player.houseTickets.includes(i) && ticket.flat().filter(Boolean).every(isDone));
+      if (index < 0) return reject('Full House not complete on any remaining ticket', true);
+
+      const housePosition = houseCount + 1;
+      const prizeAmount = prizes.houses[houseCount];
+      player.houseTickets.push(index);
+      winners.house.push({ playerName: player.name, position: housePosition, prizeAmount });
+      return win(index, options.enableMultipleHouses ? `Full House #${housePosition}` : 'Full House', prizeAmount, { housePosition });
+    }
+
+    return reject('Invalid claim type');
+  }
+
+  /** Each ticket can win one house, so there can't be more houses than tickets. */
+  housesAvailable(game) {
+    const { enableMultipleHouses, maxHouseWinners } = game.options;
+    return enableMultipleHouses ? Math.max(1, Math.min(maxHouseWinners, game.totalTicketsSold)) : 1;
+  }
+
+  /** Share the pool so each house gets `reductionPercent` less than the one before it. */
+  splitHousePool(pool, count, reductionPercent) {
+    const weights = Array.from({ length: count }, (_, i) => Math.pow(1 - reductionPercent / 100, i));
+    const total = weights.reduce((sum, w) => sum + w, 0);
+    const shares = weights.map((w) => Math.floor((pool * w) / total));
+    shares[0] += pool - shares.reduce((sum, s) => sum + s, 0); // rounding goes to the first house
+    return shares;
+  }
+
+  calculatePrizes(game) {
+    const revenue = game.totalTicketsSold * game.pricePerTicket;
+    const percent = (p) => Math.floor((revenue * p) / 100);
+    const { enableEarly5, houseReductionPercent } = game.options;
+    const housePool = percent(enableEarly5 ? 35 : 40);
+    // The remaining 5% goes to the host as commission
+    game.prizes = {
+      topLine: percent(15),
+      middleLine: percent(15),
+      bottomLine: percent(15),
+      corners: percent(10),
+      house: housePool, // total for all full houses
+      houses: this.splitHousePool(housePool, this.housesAvailable(game), houseReductionPercent),
+      early5: enableEarly5 ? percent(5) : 0,
+    };
+  }
+
+  getGameDetails(gameId) {
+    const game = this.requireGame(gameId);
+    if (game.completed) throw gameError('GAME_OVER', 'This game has already finished.');
+    return {
+      started: game.started,
+      pricePerTicket: game.pricePerTicket,
+      prizes: game.prizes,
+      playerCount: this.getPlayerList(game).length,
+      totalTicketsSold: game.totalTicketsSold,
+      totalRevenue: game.totalTicketsSold * game.pricePerTicket,
+      options: game.options,
+    };
   }
 }
 
-module.exports = { GameManager }; 
+module.exports = { GameManager, getCornerNumbers };

@@ -1,4 +1,9 @@
 // Voice service for Tambola number announcements
+const MAX_QUEUED = 4;
+const MAX_CLIP_MS = 10000;
+const DOWNLOAD_TIMEOUT_MS = 5000; // then the browser voice takes over
+const SILENT_WAV = 'data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA';
+
 class VoiceService {
   deriveLocalBase() {
     const { protocol, hostname, port } = window.location;
@@ -6,7 +11,11 @@ class VoiceService {
   }
   
   constructor() {
-    this.synth = window.speechSynthesis;
+    this.synth = window.speechSynthesis; // missing in some in-app browsers
+    this.audio = new Audio();
+    this.queue = []; // announcements waiting to be spoken
+    this.playing = false;
+    this.downloads = new Map(); // text -> download in progress
     this.isEnabled = true;
     this.voice = null;
     this.rate = 0.8; // Slightly slower for clarity
@@ -42,11 +51,13 @@ class VoiceService {
     //   voicesLength: this.synth?.getVoices()?.length || 0
     // });
     
+    this.unlockOnFirstTap();
+
     // Initialize voice when voices are loaded
     this.initializeVoice();
     
     // Handle voice loading
-    if (this.synth.onvoiceschanged !== undefined) {
+    if (this.synth && this.synth.onvoiceschanged !== undefined) {
       this.synth.onvoiceschanged = () => {
         // console.log('VoiceService: Voices changed, reinitializing...');
         this.initializeVoice();
@@ -55,6 +66,7 @@ class VoiceService {
   }
 
   initializeVoice() {
+    if (!this.synth) return;
     const voices = this.synth.getVoices();
     // console.log('VoiceService: Available voices:', voices.length, voices.map(v => `${v.name} (${v.lang})`));
     
@@ -202,188 +214,112 @@ class VoiceService {
     return calls[number] || `Number ${number}`;
   }
 
-  // Announce a number with exciting Tambola style
+  // Announce a number with its traditional Tambola call
   announceNumber(number) {
-    // console.log('VoiceService: announceNumber called', {
-    //   number,
-    //   isEnabled: this.isEnabled,
-    //   hasSynth: !!this.synth,
-    //   hasVoice: !!this.voice,
-    //   voiceName: this.voice?.name
-    // });
-    
-    if (!this.isEnabled) {
-      // console.log('VoiceService: Announcement skipped - service disabled or no synth');
-      return;
-    }
-    
-    // AI mode
-    if (this.mode === 'ai') {
-      const text = this.getNumberCall(number);
-      this.speakAI(text);
-      return;
-    }
-    
-    // Browser speech mode requires synth support
-    if (!this.synth) return;
-    
-    // Cancel any ongoing speech
-    this.synth.cancel();
-    
-    // Chrome fix: Sometimes speech synthesis gets stuck, this helps reset it
-    if (this.synth.speaking || this.synth.pending) {
-      // console.log('VoiceService: Synthesis appears stuck, attempting reset...');
-      this.synth.cancel();
-      // Small delay to ensure cancellation completes
-      setTimeout(() => {
-        this.continueAnnouncement(number);
-      }, 100);
-      return;
-    }
-    
-    this.continueAnnouncement(number);
-  }
-  
-  continueAnnouncement(number) {
-    // console.log('VoiceService: continueAnnouncement called', { number });
-    
-    const baseCall = this.getNumberCall(number);
-    
-    // Simple announcement with just the traditional Tambola call
-    // Use exciting tone through voice settings rather than extra words
-    const utterance = new SpeechSynthesisUtterance(baseCall);
-    
-    if (this.voice) {
-      utterance.voice = this.voice;
-    }
-    
-    // Make it exciting through voice modulation
-    utterance.rate = this.rate * 0.85; // Slightly slower for clarity and drama
-    utterance.pitch = this.pitch + 0.15; // Higher pitch for excitement
-    utterance.volume = this.volume;
-    
-    // utterance.onstart = () => {
-    //   console.log('VoiceService: Announcement started', { number, text: baseCall });
-    // };
-    
-    // utterance.onend = () => {
-    //   console.log('VoiceService: Announcement ended', { number, text: baseCall });
-    // };
-    
-    // utterance.onerror = (event) => {
-    //   console.error('VoiceService: Announcement error', { 
-    //     error: event.error, 
-    //     number, 
-    //     text: baseCall 
-    //   });
-    // };
-    
-    // console.log('VoiceService: Speaking announcement...', {
-    //   text: baseCall,
-    //   synthSpeaking: this.synth.speaking,
-    //   synthPending: this.synth.pending,
-    //   synthPaused: this.synth.paused
-    // });
-    
-    // Check if synthesis is stuck and try to resume
-    if (this.synth.paused) {
-      // console.log('VoiceService: Synthesis was paused, resuming...');
-      this.synth.resume();
-    }
-    
-    this.synth.speak(utterance);
-  }
-  
-  // Speak a sequence of text parts with different settings and pauses
-  speakSequence(parts, index) {
-    // console.log('VoiceService: speakSequence called', { index, totalParts: parts.length, text: parts[index]?.text });
-    
-    if (index >= parts.length) {
-      // console.log('VoiceService: speakSequence completed');
-      return;
-    }
-    
-    const part = parts[index];
-    const utterance = new SpeechSynthesisUtterance(part.text);
-    
-    // console.log('VoiceService: Creating utterance', {
-    //   text: part.text,
-    //   rate: part.rate,
-    //   pitch: part.pitch,
-    //   hasVoice: !!this.voice
-    // });
-    
-    if (this.voice) {
-      utterance.voice = this.voice;
-    }
-    
-    utterance.rate = Math.min(2.0, Math.max(0.1, part.rate));
-    utterance.pitch = Math.min(2.0, Math.max(0, part.pitch));
-    utterance.volume = this.volume;
-    
-    // When this part finishes, wait and then speak the next part
-    utterance.onend = () => {
-      // console.log('VoiceService: Utterance ended', { index, text: part.text });
-      if (part.pause > 0) {
-        setTimeout(() => {
-          this.speakSequence(parts, index + 1);
-        }, part.pause);
-      } else {
-        this.speakSequence(parts, index + 1);
-      }
-    };
-    
-    // utterance.onerror = (event) => {
-    //   console.error('VoiceService: Utterance error', { 
-    //     error: event.error, 
-    //     text: part.text, 
-    //     index 
-    //   });
-    // };
-    
-    // utterance.onstart = () => {
-    //   console.log('VoiceService: Utterance started', { index, text: part.text });
-    // };
-    
-    // console.log('VoiceService: Speaking utterance...', {
-    //   synthSpeaking: this.synth.speaking,
-    //   synthPending: this.synth.pending,
-    //   synthPaused: this.synth.paused
-    // });
-    
-    // Check if synthesis is stuck and try to resume
-    if (this.synth.paused) {
-      // console.log('VoiceService: Synthesis was paused, resuming...');
-      this.synth.resume();
-    }
-    
-    this.synth.speak(utterance);
+    this.enqueue(this.getNumberCall(number), true);
   }
 
   // Announce game events
   announceEvent(message) {
+    this.enqueue(message, false);
+  }
+
+  /* ---------------------------------- Queue ----------------------------------- */
+  // Announcements play one after another, so a win or bogey never cuts off a number.
+
+  enqueue(text, isNumber) {
     if (!this.isEnabled) return;
+    if (this.mode === 'ai') this.getAudioUrl(text).catch(() => {}); // start downloading right away
+    this.queue.push({ text, isNumber });
+    if (this.queue.length > MAX_QUEUED) {
+      // Falling behind: skip an event message first, a number only if there is nothing else
+      const event = this.queue.findIndex((item) => !item.isNumber);
+      this.queue.splice(event >= 0 ? event : 0, 1);
+    }
+    this.playQueue();
+  }
 
+  async playQueue() {
+    if (this.playing) return;
+    this.playing = true;
+    while (this.queue.length > 0) {
+      await this.speak(this.queue.shift().text);
+    }
+    this.playing = false;
+  }
+
+  async speak(text) {
     if (this.mode === 'ai') {
-      this.speakAI(message);
-      return;
+      try {
+        const url = await this.getAudioUrl(text);
+        if (this.isEnabled) await this.playUrl(url);
+        return;
+      } catch (err) {
+        console.warn('VoiceService: AI voice unavailable, using browser voice', err);
+      }
     }
+    if (this.isEnabled) await this.speakBrowser(text);
+  }
 
-    if (!this.synth) return;
+  // Resolves when the clip finishes; rejects if it could not be played
+  playUrl(url) {
+    return new Promise((resolve, reject) => {
+      const { audio } = this;
+      const finish = (settle, value) => {
+        clearTimeout(timer);
+        audio.onended = audio.onpause = audio.onerror = null;
+        settle(value);
+      };
+      const timer = setTimeout(() => finish(resolve), MAX_CLIP_MS); // never block the queue
+      audio.onended = audio.onpause = () => finish(resolve);
+      audio.onerror = () => finish(reject, new Error('Audio could not be played'));
+      audio.src = url;
+      audio.play().catch((err) => finish(reject, err));
+    });
+  }
 
-    this.synth.cancel();
+  speakBrowser(text) {
+    return new Promise((resolve) => {
+      if (!this.synth) return resolve();
+      const utterance = new SpeechSynthesisUtterance(text);
+      if (this.voice) utterance.voice = this.voice;
+      utterance.rate = this.rate;
+      utterance.pitch = this.pitch;
+      utterance.volume = this.volume;
+      const timer = setTimeout(() => {
+        this.synth.cancel(); // speech engine is stuck - reset it for the next call
+        resolve();
+      }, MAX_CLIP_MS);
+      utterance.onend = utterance.onerror = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      this.synth.resume();
+      this.synth.speak(utterance);
+    });
+  }
 
-    const utterance = new SpeechSynthesisUtterance(message);
+  // Phones only allow sound after a tap: use the first one to unlock both players
+  unlockOnFirstTap() {
+    const events = ['touchend', 'click', 'keydown'];
+    const unlock = async () => {
+      if (this.playing) return; // try again on the next tap
+      try {
+        this.audio.src = SILENT_WAV;
+        this.synth?.speak(new SpeechSynthesisUtterance(''));
+        await this.audio.play();
+        events.forEach((event) => document.removeEventListener(event, unlock, true));
+      } catch (_) {
+        // Not accepted as a tap by this browser - keep listening
+      }
+    };
+    events.forEach((event) => document.addEventListener(event, unlock, true));
+  }
 
-    if (this.voice) {
-      utterance.voice = this.voice;
-    }
-
-    utterance.rate = this.rate;
-    utterance.pitch = this.pitch;
-    utterance.volume = this.volume;
-
-    this.synth.speak(utterance);
+  stopSpeaking() {
+    this.queue = [];
+    this.audio.pause();
+    this.synth?.cancel();
   }
 
   // Control methods
@@ -393,13 +329,13 @@ class VoiceService {
 
   disable() {
     this.isEnabled = false;
-    this.synth.cancel();
+    this.stopSpeaking();
   }
 
   toggle() {
     this.isEnabled = !this.isEnabled;
     if (!this.isEnabled) {
-      this.synth.cancel();
+      this.stopSpeaking();
     }
     return this.isEnabled;
   }
@@ -420,7 +356,7 @@ class VoiceService {
 
   // Get available voices
   getAvailableVoices() {
-    if (!this.isSupported()) return [];
+    if (!this.synth) return [];
     
     const voices = this.synth.getVoices();
     // Filter for English voices and sort by preference
@@ -475,71 +411,34 @@ class VoiceService {
     };
   }
 
-  // Test function to debug voice issues
-  testVoice() {
-    // console.log('VoiceService: Testing voice...');
-    
-    if (!this.isSupported()) {
-      // console.error('VoiceService: Speech synthesis not supported');
-      return false;
+  /* ------------------------------ AI MODE HELPERS ----------------------------- */
+  // Blob URL for a phrase; simultaneous requests for the same phrase share one download
+  getAudioUrl(text) {
+    if (this.cache.has(text)) return Promise.resolve(this.cache.get(text));
+    if (!this.downloads.has(text)) {
+      this.downloads.set(text, this.downloadAudio(text).finally(() => this.downloads.delete(text)));
     }
-    
-    if (!this.isEnabled) {
-      // console.log('VoiceService: Voice is disabled');
-      return false;
-    }
-    
-    try {
-      const utterance = new SpeechSynthesisUtterance('Testing voice');
-      
-      if (this.voice) {
-        utterance.voice = this.voice;
-      }
-      
-      utterance.rate = this.rate;
-      utterance.pitch = this.pitch;
-      utterance.volume = this.volume;
-      
-      utterance.onstart = () => console.log('VoiceService: Test utterance started');
-      utterance.onend = () => console.log('VoiceService: Test utterance ended');
-      utterance.onerror = (e) => console.error('VoiceService: Test utterance error', e);
-      
-      this.synth.speak(utterance);
-      return true;
-    } catch (error) {
-      console.error('VoiceService: Test failed with exception', error);
-      return false;
-    }
+    return this.downloads.get(text);
   }
 
-  /* ------------------------------ AI MODE HELPERS ----------------------------- */
-  async speakAI(text) {
+  async downloadAudio(text) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
     try {
-      // Return early if already playing same text quickly? not needed now.
-      if (this.cache.has(text)) {
-        const url = this.cache.get(text);
-        new Audio(url).play();
-        return;
-      }
-
       const res = await fetch(`${this.apiBase}/api/tts/speech`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text })
+        body: JSON.stringify({ text }),
+        signal: controller.signal
       });
-
-      if (!res.ok) {
-        console.error('VoiceService: AI TTS fetch failed', res.status);
-        return;
-      }
-
+      if (!res.ok) throw new Error(`TTS request failed (${res.status})`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       this.cache.set(text, url);
       this.persistCacheEntry(text, blob);
-      new Audio(url).play();
-    } catch (err) {
-      console.error('VoiceService: AI speak error', err);
+      return url;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -593,24 +492,12 @@ class VoiceService {
       const text = this.getNumberCall(n);
       if (this.cache.has(text)) continue;
       try {
-        await this.speakAIPrefetch(text);
+        await this.getAudioUrl(text);
       } catch (_) {}
       await new Promise(r => setTimeout(r, 800)); // 0.8 s between calls
     }
   }
 
-  async speakAIPrefetch(text) {
-    const res = await fetch(`${this.apiBase}/api/tts/speech`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text })
-    });
-    if (!res.ok) return;
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    this.cache.set(text, url);
-    this.persistCacheEntry(text, blob);
-  }
 }
 
 // Create and export a singleton instance

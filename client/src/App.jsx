@@ -6,20 +6,23 @@ function App() {
   const [phase, setPhase] = useState('lobby');
   const [gameData, setGameData] = useState(null);
 
+  const [notice, setNotice] = useState(null); // shown on the lobby's main screen
+
   const startGame = (data) => {
     setGameData(data);
     setPhase('game');
   };
 
-  const goToLobby = () => {
+  const goToLobby = (message) => {
+    setNotice(typeof message === 'string' ? message : null);
     setPhase('lobby');
     setGameData(null);
   };
 
   return (
-    <div className="flex flex-col min-h-screen bg-purple-50">
+    <div className="flex flex-col min-h-screen">
       <main className="flex-1">
-        {phase === 'lobby' ? <Lobby onStart={startGame} /> : <GameBoard {...gameData} onBackToLobby={goToLobby} />}
+        {phase === 'lobby' ? <Lobby onStart={startGame} notice={notice} /> : <GameBoard {...gameData} onBackToLobby={goToLobby} />}
       </main>
     </div>
   );
