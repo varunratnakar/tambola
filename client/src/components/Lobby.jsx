@@ -273,7 +273,7 @@ function Lobby({ onStart, notice }) {
         <div className="panel">
           <h3>Options</h3>
           <div className="rows">
-            {optionSelect('autoDrawInterval', 'New number every', [[5, '5 seconds'], [10, '10 seconds'], [15, '15 seconds'], [20, '20 seconds'], [30, '30 seconds']])}
+            {optionSelect('autoDrawInterval', 'New number every', [[5, '5 seconds'], [7, '7 seconds'], [10, '10 seconds'], [15, '15 seconds'], [20, '20 seconds'], [30, '30 seconds']])}
             {optionSwitch('enableEarly5', 'Early 5 prize')}
             {optionSwitch('enableMultipleHouses', 'Several Full Houses')}
             {gameOptions.enableMultipleHouses && optionSelect('maxHouseWinners', 'Number of Full Houses', [[2, '2'], [3, '3'], [4, '4'], [5, '5']])}
